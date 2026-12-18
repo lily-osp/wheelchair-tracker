@@ -101,7 +101,7 @@ wheelchair-tracker/
 │   ├── src/*.rs            AT/GNSS/motion/state, host-tested
 │   └── README.md           ← build, flashing, pins, bench checklist
 ├── docs/
-│   ├── hardware.md         pin map + bench checklist
+│   ├── hardware.md         detailed pinout + wiring + bench checklist
 │   └── modem-quirks.md     SIM7600 command quirks, third-party-lib warnings
 ├── flake.nix               pinned dev shell + `nix run .#flash`
 └── README.md

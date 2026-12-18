@@ -4,53 +4,108 @@ Modem module: Waveshare SIM7600X 4G & LTE Cat-1 HAT (SIM7600CE).
 Reference: https://www.waveshare.com/wiki/SIM7600X_4G_%26_LTE_Cat-1_HAT
 
 The pin map applies to `firmware_rs/` (the firmware in this repo). Verify
-against the silkscreen on your board — C3
-SuperMini pinouts differ between sellers. GPIO18/19 are the USB Serial/JTAG pair
-and are unusable if you program over USB, which is the only programming path on
-this board.
+against the silkscreen on your board — C3 SuperMini pinouts differ between
+sellers. GPIO18/19 are the USB Serial/JTAG pair and are unusable if you program
+over USB, which is the only programming path on this board. The constants in
+`firmware_rs/src/config.rs` document the canonical assignment; esp-hal binds
+pins by concrete peripheral type in `src/bin/main.rs` and the probe binaries,
+so update those bindings too if you rewire a pin.
 
-| C3 | To | Note |
+## Pinout
+
+### ESP32-C3 SuperMini
+
+| Pin | Function in this build | I/O / level | Wiring notes |
+|---|---|---|---|
+| GPIO0 | LIS2DH **INT1** motion wake input | Input, active-high, internal pull-down | **Required for deep-sleep motion wake.** Wire the sensor's `INT1` pad here (not `INT2`). RTC wake-capable; firmware arms high-level wake with the low-power path. Without this wire the tracker still runs on timer/heartbeat wakes, but has no motion-gated wake. |
+| GPIO1 | unused | — | Leave unconnected. |
+| GPIO2 | unused | — | Strapping pin; leave unconnected. |
+| GPIO3 | unused (alternate RTC wake pin) | — | Could be used as the wake input only after changing the GPIO binding in `main.rs`/probes; not used now. |
+| GPIO4 | UART1 TX → SIM7600 HAT **RXD** (header pin 4) | Output, 3.3 V | Crossed UART: C3 TX must go to modem RX; 115200 8N1. |
+| GPIO5 | UART1 RX ← SIM7600 HAT **TXD** (header pin 3) | Input, 3.3 V | Crossed UART: C3 RX from modem TX. |
+| GPIO6 | N-MOSFET gate → modem **PWRKEY** | Output, idle **LOW** | Optional; only with an external N-MOSFET (source to GND, drain to PWRKEY, gate to GPIO6). **Never wire GPIO6 directly to PWRKEY.** Current bench auto-power build has no MOSFET and leaves GPIO6 unconnected; the floating gate is harmless. |
+| GPIO8 | I²C **SDA** → LIS2DH SDA | Bidirectional/open-drain, 3.3 V | Remove the onboard GPIO8 LED first (see below). Strapping pin — I²C pull-up holds it high at reset. External 4.7–10 kΩ pull-up to 3V3 if the sensor breakout lacks one. |
+| GPIO9 | I²C **SCL** → LIS2DH SCL | Output/open-drain, 3.3 V | Strapping/BOOT pin — keep pulled high at reset; don't let a slave hold it low during boot. |
+| GPIO10 | uplink mode switch input | Input, internal pull-up (~45 kΩ) | SPST switch to GND. Open/high = HTTP; closed/low = SMS. See [Uplink mode switch](#uplink-mode-switch). |
+| GPIO18 / GPIO19 | USB D− / D+ Serial/JTAG | USB | Reserved for flashing and serial monitor (`/dev/ttyACM0`); do not connect sensors or modem signals here. |
+| 3V3 | Regulated 3.3 V rail | Power | Powers the C3, LIS2DH VCC, and HAT VCCIO (logic reference). Never connect a Li-ion cell (4.2 V) directly here. |
+| 5V / VBUS | Modem supply rail | Power | Bench: HAT 5V/VBUS header or HAT USB VBUS. Battery build: boost to 4.0 V capable of 2 A bursts into the modem VBAT/HAT 5V input. **Not** the C3 3V3 rail. Never connect header 5V and HAT USB VBUS at the same time. |
+| GND | Common ground | Power | Mandatory common ground between C3, LIS2DH, HAT, battery/boost, and any USB source. |
+
+### LIS2DH / LIS3DH-family accelerometer
+
+| Sensor pad | To | Notes |
 |---|---|---|
-| GPIO0 | LIS2DH INT1 | active-high wake input, internal pull-down (RTC wake pin) |
-| GPIO4 | modem RXD | UART TX |
-| GPIO5 | modem TXD | UART RX |
-| GPIO6 | PWRKEY gate | optional; N-MOSFET gate, **not** PWRKEY direct |
-| GPIO8 | LIS2DH SDA | onboard LED — remove it (see below) |
-| GPIO9 | LIS2DH SCL | |
-| GPIO10 | uplink mode switch | SPST to GND: open = internet/HTTP, closed = SMS |
-| 3V3 | LIS2DH VCC | fine, draws µA |
-| 5V/VBUS | modem VBAT via boost | **not** 3V3 |
-| GND | everything | mandatory common ground |
+| VCC / VDD | C3 **3V3** | 3.3 V only; sensor draws µA in low-power 10 Hz mode. |
+| GND | Common **GND** | Same ground as the C3 and modem. |
+| SDA | C3 **GPIO8** | I²C data, 3.3 V logic. |
+| SCL | C3 **GPIO9** | I²C clock, 3.3 V logic. |
+| **INT1** | C3 **GPIO0** | **Required for motion wake.** Push-pull active-high interrupt output. Firmware routes `IA1` to INT1 (`CTRL_REG3=0x40`) and arms GPIO0 as a high-level deep-sleep wake source. Do **not** wire INT2 to GPIO0 instead. |
+| INT2 | No connect | Not used by this firmware; leave unconnected. |
+| SA0 / SDO | GND (low) | Gives I²C address **0x18** (bench-verified 2026-11-05, `WHO_AM_I=0x33`). If the pad is tied high the address is `0x19`; the production firmware uses `IMU_ADDR=0x18`, while `imu_probe`/`sleep_wake_probe` scan both. |
 
-## Uplink mode switch
+**I²C alone is not enough for motion wake.** It provides configuration and
+acceleration samples, but the C3 cannot know the chair moved while in deep
+sleep unless the sensor's `INT1` pad reaches GPIO0. Diagnostic signature of a
+missing INT1 wire: while shaking, `imu_probe` shows `INT1_SRC` setting `IA`
+(bit `0x40`, e.g. `0x6A`) but `int1_gpio0=false` never changes; with the wire
+present GPIO0 reads high when IA asserts.
 
-One SPST (slide or toggle) switch between GPIO10 and GND picks the reporting
-channel, so the mode can be changed on the chair without reflashing:
+Interrupt configuration written by the driver: low-power 10 Hz (`CTRL_REG1=0x2F`),
+high-pass filter routed to INT1 (`CTRL_REG2=0x01`) so static gravity does not
+hold the interrupt asserted, `INT1_CFG=0x3F` (both directions on all axes),
+threshold 16 mg/LSB (`IMU_THRESHOLD=16` → ~256 mg), 2-sample duration, latched
+until `INT1_SRC` is read (`CTRL_REG5=0x08`), output data unfiltered for the
+magnitude check (`CTRL_REG4=0x80`, BDU, ±2 g).
 
-- **Open** (or no switch fitted) — internal pull-up holds the pin high — the
-  tracker reports over mobile **data** (`AT+HTTP` to Adafruit IO). Near-free
-  per report and carries a full point, but needs a data SIM with credit and
-  usable LTE data coverage.
-- **Closed to GND** — the tracker reports by **SMS** to `owner`. Works wherever
-  voice-grade coverage reaches and needs no APN or data plan, but each message
-  is billed and carries only a 160-char text, so the firmware uses a slower
-  cadence (5 min moving / 1 h parked instead of 60 s / 15 min).
+### Waveshare SIM7600X HAT / SIM7600CE-T modem
 
-No external resistor is needed: the firmware samples with the internal pull-up
-and then releases it before sleep, because a closed switch across the ~45 kΩ
-pull-up would draw ~73 µA — more than the whole deep-sleep budget. If a board
-ever reads the pad as floating in sleep, fit an external 1 MΩ pull-up to 3V3
-(~3 µA) instead.
+| HAT signal | To | Notes |
+|---|---|---|
+| HAT control header pin **3 TXD** (module out) | C3 **GPIO5** (UART1 RX) | 3.3 V logic (VCCIO = 3.3 V); 115200 8N1. |
+| HAT control header pin **4 RXD** (module in) | C3 **GPIO4** (UART1 TX) | Crossed pair with TXD above. |
+| HAT control header pin **2 GND** | Common **GND** | Mandatory. |
+| HAT control header pin **1 5V** | Modem supply | Bench: HAT 5V/VBUS or HAT USB VBUS; battery build: boost 4.0 V ≥2 A pulse. Never feed modem from C3 3V3. Never connect two 5 V sources at once. |
+| HAT control header pin **15 PWR** | Auto-power jumper | Current bench has **PWR↔3V3 fitted** for auto power-on; leave FLIGHT, P4 and P6 open. With an N-MOSFET PWRKEY circuit fitted instead, GPIO6 drives the gate (idle LOW, 1500 ms HIGH pulse pulls PWRKEY low). |
+| HAT **PWRKEY** | Optional N-MOSFET drain | PWRKEY idles high via pull-up to VBAT and powers the module when pulled low ~1.5 s. Use 2N7002/AO3400: source GND, drain PWRKEY, gate GPIO6. Never drive directly from the C3. |
+| HAT **VCCIO** | **3.3 V** | Jumper on older boards / solder bridge on newer; verify modem TXD idle is ~3.3 V, not 5 V or 1.8 V. |
+| HAT **UART selection jumper** | **B** | `B` = module ↔ host header (required wiring above). `A` = host header ↔ CP2102; `C` = module ↔ CP2102 for PC AT console. With `B`, the HAT USB-to-UART bridge no longer reaches the modem. Fit both caps in the two `B` positions. |
+| HAT **USB port** | CP2102 only / power | With jumper B, HAT USB is a USB-UART to the header, not the modem. Its VBUS feeds the HAT 5 V rail; do not also feed header 5V. |
+| HAT **SIM slot** | SIM card | Required for network/HTTP/SMS; absent card gives `+CME ERROR: SIM not inserted` and `bring_up`/registration fail (GNSS polling itself still runs). |
+| HAT **GNSS antenna connector** | GNSS antenna | Required for any fix; mount with sky view, away from metal/boost inductor/cell. Cold-start TTFF ~35–60 s. |
 
-The switch is read on every wake, so a flip takes effect at the next wake (at
-most one watchdog period, 1 h) and pulls the next report forward.
+The same UART pair is also on the HAT 40-pin header at pin 8 (TXD) and pin 10
+(RXD). The module is a SIM7600CE-T (LTE Cat-1); AT port quirks and `AT+HTTP`
+behaviour are documented in [`modem-quirks.md`](modem-quirks.md).
 
-PWRKEY idles high on a pull-up to VBAT and the module powers on when pulled low
-~1.5 s. Drive it through a 2N7002/AO3400; the C3 must only touch the gate.
+### Uplink mode switch
 
-The modem cannot be powered from the C3's 3.3 V rail. VBAT needs 3.4–4.3 V and
-the radio pulls close to 2 A in transmit bursts. On 3V3 it browns out mid-burst
-and drops off the network, and it will fail USB enumeration outright.
+Optional SPST slide/toggle switch between **GPIO10** and **GND**:
+
+| Switch state | GPIO10 sampled level | Effective channel | Cadence (moving / parked) |
+|---|---|---|---|
+| Open, or switch not fitted | HIGH (internal pull-up, then released before sleep) | HTTP via `AT+HTTP` to Adafruit IO | 60 s / 15 min |
+| Closed to GND | LOW (debounced 3 samples, 2 ms apart) | SMS to `owner`; falls back to HTTP if `owner` is empty (with APN configured) | 5 min / 1 h |
+
+No external resistor is needed for the switch: the firmware enables the
+internal pull-up only while sampling and drops it to `Pull::None` before deep
+sleep, because a closed switch across the ~45 kΩ pull-up draws ~73 µA — more
+than the whole sleep budget. If the open pad floats in your environment, fit an
+external 1 MΩ pull-up to 3V3 (~3 µA) instead. The switch is read on every wake,
+so a flip takes effect at the next wake (at most one watchdog period, 1 h) and
+pulls the next report forward.
+
+### Minimum wiring checklist
+
+- [ ] **IMU:** `VCC→3V3`, `GND→GND`, `SDA→GPIO8`, `SCL→GPIO9`, **`INT1→GPIO0`**
+      (required for motion wake), `INT2→NC`, `SA0/SDO→GND` (address `0x18`).
+- [ ] **Modem:** HAT jumper on **B**, `VCCIO=3V3`, `TXD(pin 3)→GPIO5`,
+      `RXD(pin 4)→GPIO4`, `GND(pin 2)→GND`, `5V(pin 1)` from HAT USB VBUS or
+      battery boost (not C3 3V3), `PWR↔3V3` for auto-power or MOSFET gate on
+      GPIO6, SIM card fitted, GNSS antenna attached.
+- [ ] **Mode switch (optional):** SPST between GPIO10 and GND; open = HTTP,
+      closed = SMS.
+- [ ] **USB:** GPIO18/19 left reserved for the C3 native USB Serial/JTAG port.
 
 ## Remove the onboard LED — do this first
 
@@ -145,13 +200,12 @@ inductor and the Li-ion cell.
   HAT can be powered from that port with only GND/TXD/RXD going to the C3.
   Never connect two 5 V sources (header pin 1 plus USB) at the same time.
 - Control header pinout (silkscreen names): `1` 5V, `2` GND, `3` TXD
-  (module out), `4` RXD (module in), `15` PWR. Leave PWR, FLIGHT, P4 and P6
-  open. The same pair is on the 40-pin header at pin 8 (TXD) and pin 10
-  (RXD).
-- Current bench build has **no PWRKEY MOSFET**: keep PWR↔3V3 fitted for auto
-  power-on, PWR↔D6 and Flight↔D4 open, and GPIO6 unconnected. The firmware
-  still pulses GPIO6 when the first `AT` probe fails, which is harmless with
-  the gate floating.
+  (module out), `4` RXD (module in), `15` PWR. Leave FLIGHT, P4 and P6 open.
+  The same pair is on the 40-pin header at pin 8 (TXD) and pin 10 (RXD).
+- Current bench build has **no PWRKEY MOSFET**: keep **PWR↔3V3** fitted for
+  auto power-on and leave the GPIO6 gate unconnected (the firmware pulses it
+  harmlessly when the first `AT` probe fails). With a MOSFET fitted, wire
+  GPIO6→gate, source→GND, drain→PWRKEY as in the pinout table.
 - Cold-start TTFF is about 1 minute in the open; the firmware's
   `FIX_DEADLINE_MS` (45 s) may need raising for a truly cold module.
 - GNSS antenna required; place the module label-side down in the open.
@@ -170,12 +224,16 @@ these via its own code paths (`lis2dh::probe`, `sim7600::position`).
 2. **LIS2DH register readback.** Confirm `WHO_AM_I` returns `0x33` and that
    `OUT_X_L` changes when you tilt the device. Static readings mean the driver
    or the address is wrong, not the sensor.
-3. **Motion threshold tuning.** The firmware enables the INT1 high-pass filter
-   so static gravity is ignored; `INT1_CFG=0x3F` covers both directions on all
-   axes. The threshold register is 16 mg/LSB at ±2 g (`IMU_THRESHOLD` = 16 is
-   ~256 mg). At rest `INT1_SRC` IA and GPIO0 must stay low; shake/tilt and
-   confirm the interrupt fires and classifies. Verify on the actual chair, not
-   a desk.
+3. **Motion threshold tuning + INT1 wire check.** The firmware enables the
+   INT1 high-pass filter so static gravity is ignored; `INT1_CFG=0x3F` covers
+   both directions on all axes. The threshold register is 16 mg/LSB at ±2 g
+   (`IMU_THRESHOLD` = 16 is ~256 mg). Flash `imu_probe` and shake/tilt: the
+   `INT1_SRC` `IA` bit (bit 6, `0x40`) must assert **and** `int1_gpio0` must
+   read `true`. If `IA` asserts but `int1_gpio0` stays false, the sensor INT1
+   pad is not reaching GPIO0 (wrong pin/INT2/missing jumper). At rest `IA` and
+   GPIO0 should stay low. Then flash `sleep_wake_probe`, let it sleep, and
+   shake/tilt to confirm it prints `WAKE=GPIO` and stays awake. Verify on the
+   actual chair, not a desk.
 4. **GNSS acquisition.** Confirm a fix arrives via `AT+CGNSSINFO` (needs outdoor
    sky view; indoors this will not succeed and that is expected).
 5. **SMS round trip.** Verify a ping arrives before trusting SMS on battery:

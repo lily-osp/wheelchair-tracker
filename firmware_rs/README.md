@@ -151,17 +151,25 @@ Verified flash (2026-10-29): ESP32-C3 rev v0.4, 4MB, boot + first-cycle run OK.
 
 ## Pin map (must match [`../docs/hardware.md`](../docs/hardware.md))
 
-| GPIO | Function |
-|---|---|
-| 4 | C3 TX → modem RXD |
-| 5 | C3 RX ← modem TXD |
-| 6 | N-MOSFET gate → modem PWRKEY (idle LOW) |
-| 8 | I2C SDA (onboard LED removed first) |
-| 9 | I2C SCL |
-| 0 | LIS2DH INT1 (RTC wake pin; try GPIO3 if wake never fires) |
-| 10 | uplink mode switch to GND (open = HTTP, closed = SMS) |
+Full wiring tables, voltage/power notes, and the sensor/modem pad-by-pad
+pinout live in [`../docs/hardware.md`](../docs/hardware.md). Quick reference:
 
-LIS2DH I²C address: **0x18** (SDO/SA0 low; bench-verified 2026-11-05).
+| C3 pin | Function | Direction / notes |
+|---|---|---|
+| GPIO0 | LIS2DH **INT1** (RTC wake pin) | Input, active-high, internal pull-down. **Required for motion wake**; wire sensor INT1 pad here, not INT2. Without it the tracker only wakes on timers. |
+| GPIO4 | UART1 TX → modem RXD (HAT pin 4) | Output, 3.3 V, 115200 8N1. |
+| GPIO5 | UART1 RX ← modem TXD (HAT pin 3) | Input, 3.3 V. |
+| GPIO6 | N-MOSFET gate → modem PWRKEY | Output, idle LOW. Optional; **never** connect GPIO6 directly to PWRKEY. Bench auto-power build leaves it unconnected. |
+| GPIO8 | I²C SDA → LIS2DH SDA | 3.3 V open-drain; onboard GPIO8 LED must be removed first; pull up to 3V3. Strapping pin. |
+| GPIO9 | I²C SCL → LIS2DH SCL | 3.3 V open-drain; pull up to 3V3. Strapping/BOOT pin. |
+| GPIO10 | Uplink mode switch to GND | Input, internal pull-up; open = HTTP, closed = SMS (optional). |
+| GPIO18/19 | USB Serial/JTAG D−/D+ | Reserved for flashing/monitor (`/dev/ttyACM0`). |
+| 3V3 | LIS2DH VCC + HAT VCCIO | Regulated 3.3 V only; never connect a 4.2 V cell directly. |
+| 5V/VBUS | Modem supply | 3.4–4.3 V / 2 A burst capable via HAT USB or battery boost; **not** C3 3V3, never two 5 V sources at once. |
+| GND | Common ground | Mandatory across C3, LIS2DH, HAT and power source. |
+
+LIS2DH I²C address: **0x18** (SDO/SA0 low; bench-verified 2026-11-05,
+`WHO_AM_I=0x33`; `0x19` if SA0 is high, but production `IMU_ADDR` is `0x18`).
 
 ## Runtime model
 
