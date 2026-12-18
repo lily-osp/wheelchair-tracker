@@ -88,11 +88,15 @@ fn main() -> ! {
     // Dump key regs for diagnosis.
     for (name, reg) in [
         ("CTRL1", 0x20u8),
+        ("CTRL2", 0x21u8),
+        ("CTRL3", 0x22u8),
         ("CTRL4", 0x23u8),
+        ("CTRL5", 0x24u8),
         ("STATUS", 0x27u8),
         ("INT1_CFG", 0x30u8),
         ("INT1_SRC", 0x31u8),
-        ("CTRL3", 0x22u8),
+        ("INT1_THS", 0x32u8),
+        ("INT1_DUR", 0x33u8),
     ] {
         let mut v = [0u8; 1];
         let ok = i2c.write_read(addr, &[reg], &mut v).is_ok();
@@ -117,13 +121,15 @@ fn main() -> ! {
         // Sample GPIO0 first; also show SRC.
         let mut src = [0u8; 1];
         let _ = i2c.write_read(addr, &[0x31], &mut src);
+        let ia = src[0] & 0x40 != 0;
         if int1_level || src[0] != last_src || (mag - 1000).abs() > 150 {
             esp_println::println!(
-                "mag={} delta={} int1_gpio0={} src=0x{:02x}",
+                "mag={} delta={} int1_gpio0={} src=0x{:02x} ia={}",
                 mag,
                 (mag - 1000).abs(),
                 int1_level,
-                src[0]
+                src[0],
+                ia
             );
         }
         last_src = src[0];
