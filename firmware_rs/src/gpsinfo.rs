@@ -137,15 +137,27 @@ pub fn parse_position_line(line: &str) -> Option<Fix> {
 
 /// "0653.264" x N/S -> degrees x 1e7 (65.544 N -> 655440000).
 fn parse_hemisphere(value: &str, hemi: &str) -> Option<i32> {
-    if value.is_empty() || hemi.is_empty() {
+    let max_deg = match hemi {
+        "N" | "S" => 90.0,
+        "E" | "W" => 180.0,
+        _ => return None,
+    };
+    let v: f64 = value.parse().ok()?;
+    if !v.is_finite() || v < 0.0 {
         return None;
     }
-    let v: f64 = value.parse().ok()?;
     // "dddmm.mmm": whole degrees before the first two minute digits. Cast
     // instead of `f64::trunc` - the float math intrinsics are not in core.
-    let deg = ((v / 100.0) as i64) as f64;
-    let min = v - deg * 100.0;
-    let d = deg + min / 60.0;
+    let deg = (v / 100.0) as i64;
+    let min = v - deg as f64 * 100.0;
+    if !(0.0..60.0).contains(&min) {
+        return None;
+    }
+    let deg_f = deg as f64;
+    if deg_f > max_deg || (deg_f == max_deg && min > 0.0) {
+        return None;
+    }
+    let d = deg_f + min / 60.0;
     let e7 = (d * 1e7) as i32;
     Some(match hemi {
         "S" | "W" => -e7,
@@ -155,15 +167,29 @@ fn parse_hemisphere(value: &str, hemi: &str) -> Option<i32> {
 
 /// "ddmmyy" + "hhmmss.s" -> unix time, assuming UTC (GNSS is UTC).
 fn parse_unix_time(date: &str, time: &str) -> Option<u32> {
-    if date.len() < 6 {
+    let d: u32 = date.get(0..2)?.parse().ok()?;
+    let mo: u32 = date.get(2..4)?.parse().ok()?;
+    let y: u32 = 2000 + date.get(4..6)?.parse::<u32>().ok()?;
+    if !(1..=12).contains(&mo) {
         return None;
     }
-    let d: u32 = date[0..2].parse().ok()?;
-    let mo: u32 = date[2..4].parse().ok()?;
-    if !(1..=31).contains(&d) || !(1..=12).contains(&mo) {
+    let month_days = [
+        31,
+        if is_leap(y) { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if d == 0 || d > month_days[(mo - 1) as usize] {
         return None;
     }
-    let y: u32 = 2000 + date[4..6].parse::<u32>().ok()?;
     let h: u32 = time.get(0..2).and_then(|s| s.parse().ok()).unwrap_or(0);
     let mi: u32 = time.get(2..4).and_then(|s| s.parse().ok()).unwrap_or(0);
     let s: u32 = time.get(4..6).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -171,13 +197,20 @@ fn parse_unix_time(date: &str, time: &str) -> Option<u32> {
         return None;
     }
 
-    let leap_years = (y - 1972) / 4 + 1;
     const CUM: [u32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
-    let mut days = (y - 1970) * 365 + leap_years + CUM[(mo - 1) as usize] + d - 1;
+    let mut days = (y - 1970) * 365 + leap_days_before(y) + CUM[(mo - 1) as usize] + d - 1;
     if mo > 2 && is_leap(y) {
         days += 1;
     }
     Some(((days * 24 + h) * 60 + mi) * 60 + s)
+}
+
+/// Leap days in [1970-01-01, y-01-01).
+fn leap_days_before(y: u32) -> u32 {
+    let p = y.saturating_sub(1);
+    let leaps_through_p = p / 4 - p / 100 + p / 400;
+    // 1970-01-01 had 492/19/4 = 477 leap days behind it.
+    leaps_through_p - (1969 / 4 - 1969 / 100 + 1969 / 400)
 }
 
 fn is_leap(y: u32) -> bool {
@@ -252,5 +285,35 @@ mod tests {
         assert!(parse_unix_time("000000", "000000").is_none());
         assert!(parse_unix_time("991399", "000000").is_none());
         assert!(parse_unix_time("010125", "246000").is_none());
+        assert!(parse_unix_time("310225", "000000").is_none(), "Feb 31");
+        assert!(
+            parse_unix_time("290202", "000000").is_none(),
+            "not a leap year"
+        );
+    }
+
+    #[test]
+    fn unix_time_handles_leap_years_including_2000() {
+        assert_eq!(parse_unix_time("010100", "000000.0"), Some(946_684_800));
+        assert_eq!(parse_unix_time("290200", "000000.0"), Some(951_782_400));
+        assert_eq!(parse_unix_time("010300", "000000.0"), Some(951_868_800));
+        assert_eq!(parse_unix_time("290224", "000000.0"), Some(1_709_164_800));
+    }
+
+    #[test]
+    fn malformed_date_does_not_panic_on_utf8_boundaries() {
+        assert!(parse_unix_time("ééé", "000000.0").is_none());
+        assert!(parse_unix_time("0é0100", "000000.0").is_none());
+    }
+
+    #[test]
+    fn invalid_coordinates_are_rejected() {
+        assert!(parse_hemisphere("0660.000", "S").is_none(), "minutes >= 60");
+        assert!(parse_hemisphere("9100.000", "N").is_none(), "lat > 90");
+        assert!(parse_hemisphere("18100.000", "E").is_none(), "lon > 180");
+        assert!(parse_hemisphere("-0653.264", "S").is_none());
+        assert!(parse_hemisphere("0653.264", "X").is_none());
+        assert!(parse_hemisphere("NaN", "N").is_none());
+        assert!(parse_hemisphere("inf", "N").is_none());
     }
 }

@@ -106,14 +106,18 @@ impl LineBuffer {
             if b == b'\n' {
                 if self.poisoned {
                     self.dropped += 1;
-                } else if produced < out.len() {
+                } else {
                     let line = trim_ascii(&self.rx[..self.len]);
-                    out[produced].clear();
                     if line.len() > LINE_CAP {
                         self.dropped += 1;
                     } else if !line.is_empty() {
-                        let _ = out[produced].push_str(line);
-                        produced += 1;
+                        if produced < out.len() {
+                            out[produced].clear();
+                            let _ = out[produced].push_str(line);
+                            produced += 1;
+                        } else {
+                            self.dropped += 1;
+                        }
                     }
                 }
                 self.len = 0;
@@ -153,7 +157,10 @@ pub fn classify(line: &str) -> LineKind {
         return LineKind::Ok;
     }
     for p in TERMINAL_ERR {
-        if line.len() >= p.len() && line[..p.len()].eq_ignore_ascii_case(p) {
+        if line
+            .get(..p.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(p))
+        {
             return LineKind::Err;
         }
     }
@@ -269,6 +276,18 @@ pub fn valid_body(text: &str) -> bool {
     !text.is_empty() && text.len() <= 160 && text.chars().all(|c| c.is_ascii_graphic() || c == ' ')
 }
 
+/// Local guard for an `AT+HTTPPARA="URL","..."` value: plain HTTP only, no
+/// whitespace/control/quote/backslash characters, and short enough for the
+/// command buffer (`post_inner` holds a 192-byte URL plus AT framing).
+pub fn valid_url(url: &str) -> bool {
+    !url.is_empty()
+        && url.len() <= 192
+        && url.starts_with("http://")
+        && url
+            .bytes()
+            .all(|b| (0x21..=0x7e).contains(&b) && !matches!(b, b'"' | b'\\'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,6 +334,24 @@ mod tests {
         assert_eq!(classify("+CMTI: \"SM\",3"), LineKind::Urc);
         assert_eq!(classify("+CGMR: LE20B05"), LineKind::Data);
         assert_eq!(classify("SIM7600CE-T"), LineKind::Data);
+    }
+
+    #[test]
+    fn classify_handles_multibyte_text_without_panicking() {
+        assert_eq!(classify("ééé"), LineKind::Data);
+        assert_eq!(classify("ééERROR"), LineKind::Data);
+        assert_eq!(classify("+CME ERROR: É"), LineKind::Err);
+    }
+
+    #[test]
+    fn feed_accounts_lines_dropped_at_output_capacity() {
+        let mut lb = LineBuffer::new();
+        let mut out = lines();
+        let n = lb.feed(b"a\nb\nc\nd\ne\nf\ng\nh\ni\nOK\n", &mut out);
+        assert_eq!(n, MAX_LINES);
+        assert_eq!(out[0].as_str(), "a");
+        assert_eq!(out[MAX_LINES - 1].as_str(), "h");
+        assert_eq!(lb.dropped(), 2, "i and OK overflowed the output array");
     }
 
     #[test]
@@ -395,5 +432,22 @@ mod tests {
             "control chars rejected"
         );
         assert!(!valid_body(&"x".repeat(161)));
+    }
+
+    #[test]
+    fn url_validation_rejects_injection_and_non_http() {
+        assert!(valid_url(
+            "http://io.adafruit.com:80/api/v2/u/feeds/l/data?X-AIO-Key=k"
+        ));
+        assert!(!valid_url("https://example.com/"));
+        assert!(!valid_url("http://example.com/\""));
+        assert!(!valid_url("http://example.com/\r\nAT+CMGS=\"x\""));
+        assert!(!valid_url("http://example.com/a\\b"));
+        assert!(!valid_url("http://example.com/a b"));
+        assert!(!valid_url(""));
+        assert!(!valid_url(&format!(
+            "http://example.com/{}",
+            "a".repeat(175)
+        )));
     }
 }

@@ -15,7 +15,7 @@ use core::fmt::Write as _;
 use embassy_time::Duration;
 use heapless::String;
 
-use crate::at::field;
+use crate::at::{field, valid_url};
 use crate::sim7600::{ModemError, Sim7600};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +47,9 @@ pub async fn post_json(sim: &mut Sim7600<'_>, url: &str, body: &[u8]) -> Result<
         return Err(UplinkError::BadUrl);
     }
 
+    // Drop stale URC bytes from an earlier wake/session before starting.
+    sim.drain();
+
     // A session left open by a previous wake makes HTTPINIT fail. Recover
     // once - this is the documented behaviour, not a fault.
     if !sim.ok("AT+HTTPINIT").await {
@@ -76,26 +79,35 @@ async fn post_inner(sim: &mut Sim7600<'_>, url: &str, body: &[u8]) -> Result<u16
 
     let mut data = String::<64>::new();
     let _ = write!(data, "AT+HTTPDATA={},20000", body.len());
-    let _ = sim.uart_mut().write(data.as_bytes());
-    let _ = sim.uart_mut().write(b"\r\n");
-    if sim
-        .wait_line("DOWNLOAD", Duration::from_secs(5))
+    sim.write_raw(data.as_bytes()).await?;
+    sim.write_raw(b"\r\n").await?;
+    match sim
+        .wait_line_result("DOWNLOAD", Duration::from_secs(5))
         .await
-        .is_none()
     {
-        return Err(UplinkError::Data);
+        Ok(_) => {}
+        Err(ModemError::Rejected) => return Err(UplinkError::Rejected(ModemError::Rejected)),
+        Err(_) => return Err(UplinkError::Data),
     }
 
-    let _ = sim.uart_mut().write(body);
-    let _ = sim.uart_mut().write(b"\r\n");
-    if sim.wait_line("OK", Duration::from_secs(10)).await.is_none() {
-        return Err(UplinkError::Data);
+    // Send exactly the declared number of body bytes; an extra CRLF would be
+    // parsed as a stray empty AT command and can desync the next response.
+    sim.write_raw(body).await?;
+    match sim.wait_line_result("OK", Duration::from_secs(10)).await {
+        Ok(_) => {}
+        Err(ModemError::Rejected) => return Err(UplinkError::Rejected(ModemError::Rejected)),
+        Err(_) => return Err(UplinkError::Data),
     }
 
-    let _ = sim.ok("AT+HTTPACTION=1").await;
+    // Send the action command raw and wait for the URC in one continuous scan:
+    // using command()/ok() here would stop at the immediate OK and could drop
+    // a +HTTPACTION line that arrived in the same UART chunk.
+    sim.write_raw(b"AT+HTTPACTION=1\r\n").await?;
     let deadline = Duration::from_millis(crate::config::UPLINK_DEADLINE_MS as u64);
-    let Some(urc) = sim.wait_line("+HTTPACTION:", deadline).await else {
-        return Err(UplinkError::Timeout);
+    let urc = match sim.wait_line_result("+HTTPACTION:", deadline).await {
+        Ok(line) => line,
+        Err(ModemError::Timeout) => return Err(UplinkError::Timeout),
+        Err(e) => return Err(UplinkError::Rejected(e)),
     };
     // "+HTTPACTION: 1,200,195" -> status is field 1.
     let code: u16 = field(urc.as_str(), 1).parse().unwrap_or(0);
@@ -104,17 +116,4 @@ async fn post_inner(sim: &mut Sim7600<'_>, url: &str, body: &[u8]) -> Result<u16
     } else {
         Err(UplinkError::Status(code))
     }
-}
-
-/// Local guard: no quotes, CR/LF or spaces, `http://` only, sane length.
-/// The 192-byte cap is what `post_inner`'s command buffer can hold around a
-/// URL (`AT+HTTPPARA="URL","..."` adds 22 bytes); a longer URL is rejected
-/// here rather than silently truncated into the modem.
-fn valid_url(url: &str) -> bool {
-    !url.is_empty()
-        && url.len() <= 192
-        && url.starts_with("http://")
-        && !url
-            .bytes()
-            .any(|b| matches!(b, b'"' | b'\r' | b'\n' | b' '))
 }

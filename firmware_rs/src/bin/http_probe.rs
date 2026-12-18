@@ -40,17 +40,23 @@ fn main() -> ! {
     cmd(&mut uart, &delay, "AT+CREG?", 2_000, &["OK"]);
     cmd(&mut uart, &delay, "AT+CGATT?", 2_000, &["OK"]);
 
-    let mut url = String::<192>::new();
-    let _ = core::fmt::Write::write_fmt(
+    let mut url = String::<224>::new();
+    if core::fmt::Write::write_fmt(
         &mut url,
         format_args!(
-            "AT+HTTPPARA=\"URL\",\"http://{}/api/v2/{}/feeds/{}/data?X-AIO-Key={}\"",
+            "AT+HTTPPARA=\"URL\",\"http://{}:{}/api/v2/{}/feeds/{}/data?X-AIO-Key={}\"",
             cfg::SERVER_HOST,
+            cfg::SERVER_PORT,
             cfg::AIO_USER,
             cfg::AIO_FEED_LOCATION,
             cfg::AIO_KEY
         ),
-    );
+    )
+    .is_err()
+    {
+        esp_println::println!("URL too long");
+        idle(&delay);
+    }
 
     if !cmd(&mut uart, &delay, "AT+HTTPINIT", 3_000, &["OK"]) {
         esp_println::println!(
@@ -91,8 +97,10 @@ fn main() -> ! {
         esp_println::println!("no DOWNLOAD prompt");
         idle(&delay);
     }
-    let _ = uart.write(body);
-    let _ = uart.write(b"\r\n");
+    if !write_all(&mut uart, body) || !write_all(&mut uart, b"\r\n") {
+        esp_println::println!("UART write failed while sending body");
+        idle(&delay);
+    }
     let _ = uart.flush();
     if !wait_for(&mut uart, &delay, 10_000, &["OK"]) {
         esp_println::println!("body was not accepted");
@@ -121,6 +129,18 @@ fn idle(delay: &Delay) -> ! {
     }
 }
 
+/// Writes every byte to the blocking UART, looping over short FIFO writes.
+fn write_all(uart: &mut Uart<'_, esp_hal::Blocking>, bytes: &[u8]) -> bool {
+    let mut remaining = bytes;
+    while !remaining.is_empty() {
+        match uart.write(remaining) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => remaining = &remaining[n..],
+        }
+    }
+    true
+}
+
 /// Writes one command and waits for one of `needles`, printing every line.
 fn cmd(
     uart: &mut Uart<'_, esp_hal::Blocking>,
@@ -129,9 +149,13 @@ fn cmd(
     wait_ms: u32,
     needles: &[&str],
 ) -> bool {
-    esp_println::println!(">> {}", c);
-    let _ = uart.write(c.as_bytes());
-    let _ = uart.write(b"\r\n");
+    if c.contains("X-AIO-Key=") {
+        esp_println::println!(">> AT+HTTPPARA=\"URL\",\"<redacted>\"");
+    } else {
+        esp_println::println!(">> {}", c);
+    }
+    let _ = write_all(uart, c.as_bytes());
+    let _ = write_all(uart, b"\r\n");
     let _ = uart.flush();
     wait_for(uart, delay, wait_ms, needles)
 }

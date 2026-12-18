@@ -83,15 +83,21 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
         esp_println::println!("  {}", line);
     }
 
-    let mut url = String::<320>::new();
-    let _ = write!(
+    let mut url = String::<192>::new();
+    if write!(
         &mut url,
-        "http://{}/api/v2/{}/feeds/{}/data?X-AIO-Key={}",
+        "http://{}:{}/api/v2/{}/feeds/{}/data?X-AIO-Key={}",
         cfg::SERVER_HOST,
+        cfg::SERVER_PORT,
         cfg::AIO_USER,
         cfg::AIO_FEED_LOCATION,
         cfg::AIO_KEY
-    );
+    )
+    .is_err()
+    {
+        esp_println::println!("http=BadUrl");
+        idle().await;
+    }
 
     esp_println::println!(
         "posting to {}/api/v2/{}/feeds/{}/data...",

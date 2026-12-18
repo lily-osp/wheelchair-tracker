@@ -90,9 +90,25 @@ impl<'d> Sim7600<'d> {
         this
     }
 
-    /// The UART, for the caller that hands it to the PPP runner.
-    pub fn uart_mut(&mut self) -> &mut Uart<'d, esp_hal::Async> {
-        self.uart
+    /// Writes every byte to the async UART. `Uart::write` only fills the
+    /// hardware TX FIFO (~128 bytes) and may return a short count, so callers
+    /// must loop; all commands/URLs/HTTP bodies go through this path.
+    async fn write_all(&mut self, bytes: &[u8]) -> Result<(), ModemError> {
+        let mut remaining = bytes;
+        while !remaining.is_empty() {
+            match self.uart.write_async(remaining).await {
+                Ok(0) => return Err(ModemError::Uart),
+                Ok(n) => remaining = &remaining[n..],
+                Err(_) => return Err(ModemError::Uart),
+            }
+        }
+        Ok(())
+    }
+
+    /// Raw byte write for protocols with their own framing (AT+HTTPDATA body,
+    /// AT+HTTPACTION URC wait). Writes the complete slice.
+    pub async fn write_raw(&mut self, bytes: &[u8]) -> Result<(), ModemError> {
+        self.write_all(bytes).await
     }
 
     /// Discards buffered input - after a baud change or a hard reset.
@@ -115,20 +131,16 @@ impl<'d> Sim7600<'d> {
     pub async fn command(&mut self, cmd: &str, timeout: Option<Duration>) -> CommandOutput {
         let t = timeout.unwrap_or(self.timeout);
         for attempt in 0..=self.retries {
-            let out = self.send_and_read(cmd, t, None).await;
-            match out {
-                Some(out) if !out.res.timed_out || attempt == self.retries => {
-                    return out;
-                }
-                _ => {
-                    // Timed out: the module is mid-reply. A bare CR resyncs.
-                    Timer::after_millis(20).await;
-                    self.buf.reset();
-                    let _ = self.uart.write(b"\r\n");
-                    self.buf.reset();
-                    Timer::after_millis(100 * (attempt as u64 + 1)).await;
-                }
+            let out = self.send_and_read(cmd, t).await;
+            if !out.res.timed_out || attempt == self.retries {
+                return out;
             }
+            // Timed out: the module is mid-reply. A bare CR resyncs.
+            Timer::after_millis(20).await;
+            self.buf.reset();
+            let _ = self.write_all(b"\r\n").await;
+            self.buf.reset();
+            Timer::after_millis(100 * (attempt as u64 + 1)).await;
         }
         CommandOutput::empty()
     }
@@ -137,13 +149,17 @@ impl<'d> Sim7600<'d> {
         self.command(cmd, None).await.res.ok
     }
 
+    /// `(ok, timed_out)` without handing the large CommandOutput to callers.
+    pub async fn ok_or_timed_out(&mut self, cmd: &str) -> (bool, bool) {
+        let out = self.command(cmd, None).await;
+        (out.res.ok, out.res.timed_out)
+    }
+
     /// Wait for the module to answer AT. Call after pulsing PWRKEY.
     pub async fn sync(&mut self, attempts: u8, delay_ms: u32) -> bool {
         for _ in 0..attempts {
-            let out = self
-                .send_and_read("AT", Duration::from_millis(1000), None)
-                .await;
-            if out.is_some_and(|o| o.res.ok) {
+            let out = self.send_and_read("AT", Duration::from_millis(1000)).await;
+            if out.res.ok {
                 return true;
             }
             self.drain();
@@ -291,39 +307,50 @@ impl<'d> Sim7600<'d> {
         let mut cmd = String::<48>::new();
         let _ = write!(cmd, "AT+CMGS=\"{}\"", clean);
 
-        // Phase 1: send, wait for the '>' prompt.
-        let _ = self.uart.write(cmd.as_bytes());
-        let _ = self.uart.write(b"\r\n");
-        let Some(_) = self
-            .read_lines(Duration::from_millis(20_000), Some(">"))
-            .await
-        else {
-            return Err(ModemError::Timeout);
-        };
+        // Phase 1: send, wait for the '>' prompt. The prompt is a bare '>'
+        // with no trailing newline, so a line-only reader would block until
+        // the body is sent. Scan bytes directly, while still classifying any
+        // complete error line (e.g. a rejected number).
+        self.buf.reset();
+        self.write_all(cmd.as_bytes()).await?;
+        self.write_all(b"\r\n").await?;
+        if let Err(e) = self.wait_prompt(b'>', Duration::from_millis(20_000)).await {
+            // Abort input mode in case the prompt timed out after partially
+            // arriving; ESC is harmless if the modem already rejected.
+            let _ = self.write_all(b"\x1b").await;
+            self.drain();
+            return Err(e);
+        }
+        self.buf.reset();
         // Phase 2: body plus CR before Ctrl-Z; without the CR some firmware
         // includes it in the message.
-        let _ = self.uart.write(text.as_bytes());
-        let _ = self.uart.write(b"\r\x1a");
+        self.write_all(text.as_bytes()).await?;
+        self.write_all(b"\r\x1a").await?;
         // Phase 3: normal terminating result code.
-        let Some(out) = self.read_lines(Duration::from_millis(20_000), None).await else {
-            return Err(ModemError::Timeout);
-        };
+        let out = self.read_lines(Duration::from_millis(20_000)).await;
         if !out.res.ok {
-            return Err(ModemError::Rejected);
+            return Err(if out.res.timed_out {
+                ModemError::Timeout
+            } else {
+                ModemError::Rejected
+            });
         }
-        Ok(out.value("+CMGS", 0).parse().unwrap_or(0))
+        out.value("+CMGS", 0)
+            .parse()
+            .map_err(|_| ModemError::Rejected)
     }
 
     /// Idempotent power-on probe: true when the module answers.
     pub async fn answers(&mut self) -> bool {
-        self.send_and_read("AT", Duration::from_millis(700), None)
+        self.send_and_read("AT", Duration::from_millis(700))
             .await
-            .is_some_and(|o| o.res.ok)
+            .res
+            .ok
     }
 
     /// Dials the PPP data connection; returns once the stream is binary.
     pub async fn dial(&mut self, timeout: Duration) -> Result<(), ModemError> {
-        let _ = self.uart.write(b"ATD*99***1#\r\n");
+        self.write_all(b"ATD*99***1#\r\n").await?;
         let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -339,7 +366,10 @@ impl<'d> Sim7600<'d> {
                     for line in &pending[..got] {
                         // SIMCom appends the DTE speed ("CONNECT 115200") on
                         // some builds; the prefix is what matters.
-                        if line.len() >= 7 && line[..7].eq_ignore_ascii_case("CONNECT") {
+                        if line
+                            .get(..7)
+                            .is_some_and(|head| head.eq_ignore_ascii_case("CONNECT"))
+                        {
                             return Ok(());
                         }
                         if classify(line) == LineKind::Err {
@@ -356,47 +386,86 @@ impl<'d> Sim7600<'d> {
     /// Reads lines until one starts with `prefix` (case-insensitive). Used for
     /// non-terminal replies: the `DOWNLOAD` prompt and `+HTTPACTION` URCs.
     pub async fn wait_line(&mut self, prefix: &str, timeout: Duration) -> Option<String<LINE_CAP>> {
+        self.wait_line_result(prefix, timeout).await.ok()
+    }
+
+    /// Like `wait_line`, but returns a qualified `ERROR` line immediately as
+    /// `Rejected` instead of waiting out the whole timeout; `Timeout`/`Uart`
+    /// are likewise distinct from a stale/unrelated line.
+    pub async fn wait_line_result(
+        &mut self,
+        prefix: &str,
+        timeout: Duration,
+    ) -> Result<String<LINE_CAP>, ModemError> {
         let mut pending: [String<LINE_CAP>; MAX_LINES] = core::array::from_fn(|_| String::new());
         let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.as_ticks() == 0 {
-                return None;
+                return Err(ModemError::Timeout);
             }
             let mut chunk = [0u8; 256];
             match with_timeout(remaining, self.uart.read_async(&mut chunk)).await {
                 Ok(Ok(n)) => {
                     let got = self.buf.feed(&chunk[..n], &mut pending);
                     for line in &pending[..got] {
-                        if line.len() >= prefix.len()
-                            && line[..prefix.len()].eq_ignore_ascii_case(prefix)
+                        if line
+                            .get(..prefix.len())
+                            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
                         {
-                            return Some(line.clone());
+                            return Ok(line.clone());
+                        }
+                        if classify(line) == LineKind::Err {
+                            return Err(ModemError::Rejected);
                         }
                     }
                 }
-                _ => return None,
+                Ok(Err(_)) => return Err(ModemError::Uart),
+                Err(_) => return Err(ModemError::Timeout),
             }
         }
     }
 
-    async fn send_and_read(
-        &mut self,
-        cmd: &str,
-        timeout: Duration,
-        prompt: Option<&str>,
-    ) -> Option<CommandOutput> {
-        let _ = self.uart.write(cmd.as_bytes());
-        let _ = self.uart.write(b"\r\n");
-        self.read_lines(timeout, prompt).await
+    async fn send_and_read(&mut self, cmd: &str, timeout: Duration) -> CommandOutput {
+        if self.write_all(cmd.as_bytes()).await.is_err() || self.write_all(b"\r\n").await.is_err() {
+            return CommandOutput::empty();
+        }
+        self.read_lines(timeout).await
     }
 
-    /// Reads lines until OK/ERROR/prompt/timeout, classifying as it goes.
-    async fn read_lines(
-        &mut self,
-        timeout: Duration,
-        prompt: Option<&str>,
-    ) -> Option<CommandOutput> {
+    /// Waits for a single-byte prompt that may not be newline-terminated
+    /// (the SMS `> ` prompt). Complete lines before the prompt are still
+    /// classified so an ERROR reply fails fast.
+    async fn wait_prompt(&mut self, prompt: u8, timeout: Duration) -> Result<(), ModemError> {
+        let mut pending: [String<LINE_CAP>; MAX_LINES] = core::array::from_fn(|_| String::new());
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.as_ticks() == 0 {
+                return Err(ModemError::Timeout);
+            }
+            let mut chunk = [0u8; 128];
+            match with_timeout(remaining, self.uart.read_async(&mut chunk)).await {
+                Ok(Ok(n)) => {
+                    if chunk[..n].contains(&prompt) {
+                        return Ok(());
+                    }
+                    let got = self.buf.feed(&chunk[..n], &mut pending);
+                    if pending[..got]
+                        .iter()
+                        .any(|line| classify(line) == LineKind::Err)
+                    {
+                        return Err(ModemError::Rejected);
+                    }
+                }
+                Ok(Err(_)) => return Err(ModemError::Uart),
+                Err(_) => return Err(ModemError::Timeout),
+            }
+        }
+    }
+
+    /// Reads lines until OK/ERROR/timeout, classifying as it goes.
+    async fn read_lines(&mut self, timeout: Duration) -> CommandOutput {
         let mut out = CommandOutput::empty();
         let mut pending: [String<LINE_CAP>; MAX_LINES] = core::array::from_fn(|_| String::new());
         let deadline = Instant::now() + timeout;
@@ -406,7 +475,7 @@ impl<'d> Sim7600<'d> {
             if remaining.as_ticks() == 0 {
                 out.res.timed_out = true;
                 out.res.ok = false;
-                return Some(out);
+                return out;
             }
 
             let mut chunk = [0u8; 256];
@@ -414,13 +483,10 @@ impl<'d> Sim7600<'d> {
                 Ok(Ok(n)) => {
                     let got = self.buf.feed(&chunk[..n], &mut pending);
                     for line in &pending[..got] {
-                        if prompt.is_some_and(|p| line == p) {
-                            return Some(out);
-                        }
                         match classify(line) {
                             LineKind::Ok => {
                                 out.res.ok = true;
-                                return Some(out);
+                                return out;
                             }
                             LineKind::Err => {
                                 if line.starts_with("+CME ERROR") || line.starts_with("+CMS ERROR")
@@ -428,7 +494,7 @@ impl<'d> Sim7600<'d> {
                                     out.res.cme_code = cme_code(line);
                                 }
                                 out.res.ok = false;
-                                return Some(out);
+                                return out;
                             }
                             LineKind::Urc => {
                                 let _ = out.urcs.push(line.clone());
@@ -441,14 +507,14 @@ impl<'d> Sim7600<'d> {
                 }
                 Ok(Err(_)) => {
                     out.res.ok = false;
-                    return Some(out);
+                    return out;
                 }
                 // Outer deadline - the reads above are bounded by the same
                 // deadline, so this is the common timeout exit.
                 Err(_) => {
                     out.res.timed_out = true;
                     out.res.ok = false;
-                    return Some(out);
+                    return out;
                 }
             }
         }

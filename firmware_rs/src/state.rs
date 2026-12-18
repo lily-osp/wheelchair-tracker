@@ -49,9 +49,10 @@ pub struct PersistState {
     pub next_report_ms: MonoMs,
     /// Accumulated monotonic ms (awake + slept), advanced by the caller.
     pub mono_ms: MonoMs,
-    /// Absolute mono_ms the sleep deadline was armed for; a timer wake
-    /// restores `mono_ms` to exactly this.
-    pub sleep_target_ms: MonoMs,
+    /// RTC counter (ms since power-up) read when the chip entered deep sleep.
+    /// On the next wake the elapsed RTC delta advances `mono_ms` accurately
+    /// for both timer and GPIO wake paths.
+    pub rtc_anchor_ms: MonoMs,
 
     /// Motion hysteresis streaks; in RTC memory, because the CPU resets on
     /// every wake and function-local statics are lost (this is issue #2).
@@ -80,7 +81,7 @@ impl PersistState {
         fix_mono_ms: 0,
         next_report_ms: 0,
         mono_ms: 0,
-        sleep_target_ms: 0,
+        rtc_anchor_ms: 0,
         moving_streak: 0,
         idle_streak: 0,
         via: 0,

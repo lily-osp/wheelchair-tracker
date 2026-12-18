@@ -4,11 +4,10 @@ Rust (`no_std`, esp-hal): motion-gated location tracker on ESP32-C3 SuperMini +
 SIM7600CE-T + LIS2DH.
 
 **Status: partially bench-verified on hardware.** All
-parsing/classification/validation logic is host-tested (44 tests, `cargo test`
+parsing/classification/validation logic is host-tested (51 tests, `cargo test`
 command below). Board smoke (2026-10-29, no peripherals): flash + boot ✔,
-esp-hal/esp-rtos init ✔, RTC-fast state surviving deep sleep ✔, exact
-`mono_ms` restoration on timer wake ✔, stable wake → classify → report → sleep
-loop ✔, bounded absent-modem probe ✔.
+esp-hal/esp-rtos init ✔, RTC-fast state surviving deep sleep ✔, stable
+wake → classify → report → sleep loop ✔, bounded absent-modem probe ✔.
 
 **Bench-verified 2026-11-05 (ESP32-C3 ↔ SIM7600CE-T, SIM+antennas, Telkomsel
 LTE):** AT link, SIM ready, registration, GNSS fix, and **end-to-end HTTP POST
@@ -17,11 +16,15 @@ landed in the feed). `PPP` (`ATD*99***1#`) was exercised but is **not usable**
 on this carrier/firmware: TCP connects, the first request is reset with zero
 bytes returned — so the uplink uses the module's own HTTP stack.
 
-**Still unverified:** LIS2DH I2C/INT1 wake, `AT+CPOF` recovery, deep-sleep
-current, and a live report from the full `firmware_rs` image carrying GNSS
-coordinates (USB-JTAG serial re-enumerated after the full-image flash on this
-bench; replug/monitor to capture). Treat sensor paths as bench-pending until
-`docs/hardware.md`'s checklist runs.
+**Bench-verified 2026-11-05 (IMU):** LIS2DH-family clone at I²C `0x18`
+(WHO_AM_I `0x33`), accelerometer reads ~1 g magnitude, and `INT1_SRC` shows
+activity.
+
+**Still unverified:** physical INT1→GPIO0 deep-sleep wake, SMS round trip,
+`AT+CPOF` recovery, deep-sleep current, and a live report from the full
+`firmware_rs` image carrying GNSS coordinates (USB-JTAG serial re-enumerated
+after the full-image flash on this bench; replug/monitor to capture). Treat
+those paths as bench-pending until `docs/hardware.md`'s checklist runs.
 
 ## Issues #1–#6 fixed by construction
 
@@ -158,7 +161,7 @@ Verified flash (2026-10-29): ESP32-C3 rev v0.4, 4MB, boot + first-cycle run OK.
 | 0 | LIS2DH INT1 (RTC wake pin; try GPIO3 if wake never fires) |
 | 10 | uplink mode switch to GND (open = HTTP, closed = SMS) |
 
-Modem I2C address: 0x19 (LIS2DH, SDO/SA0 high).
+LIS2DH I²C address: **0x18** (SDO/SA0 low; bench-verified 2026-11-05).
 
 ## Runtime model
 
@@ -166,21 +169,31 @@ Modem I2C address: 0x19 (LIS2DH, SDO/SA0 high).
   modem UART, runs `AT+HTTP` (init → set URL/body → `HTTPACTION` → term), and
   returns before sleeping. No PPP session, no DNS-in-AT-context handoff.
 - Wake causes (`wakeup_cause()`): GPIO = motion (IMU INT1), Timer = heartbeat.
-  Motion wakes never touch the modem — they only advance hysteresis and, on a
-  transition, pull the next report forward.
-- Timer wakes restore `mono_ms` exactly from the armed `sleep_target_ms`;
-  motion wakes bill one `POLL_MS` (sleep length is unknowable on that path).
+  Every non-power-on wake classifies motion and checks the report deadline, so
+  motion wakes normally never touch the modem, but an overdue report still runs
+  even during a burst of GPIO wakes or simultaneous GPIO+Timer causes.
+- A hardware RTC timer (ms since power-up) keeps running through deep sleep.
+  The persisted `rtc_anchor_ms` records when sleep was entered, so every wake
+  advances `mono_ms` by the real elapsed time (timer and GPIO alike); awake
+  `Instant` deltas are added before sealing.
 - Cadences advance only on a successful send; failures retry after 60 s.
   Deep sleep always clamps to ≥ 2 s (the RTC deadline panics if too near) and
   ≤ 1 h; that upper clamp is the heartbeat backstop when the IMU is silent.
 - The mode switch is read with the internal pull-up, then dropped to
   `Pull::None` before sleep: a closed switch across the ~45 kΩ pull-up draws
   ~73 µA, more than the entire sleep budget. Three samples 2 ms apart debounce
-  it; a disagreeing read keeps the previous channel.
+  it; a disagreeing read keeps the previous channel. Selecting SMS without a
+  configured `owner` resolves to HTTP *before* bring-up, so the APN is set and
+  the HTTP cadence is used.
 - Satellite count is reported only when a fix actually carried it — 0 or
   omitted otherwise (issue #7).
 - Modem power-on is idempotent (probe before pulse); power-off prefers
-  `AT+CPOF`, with a PWRKEY pulse as fallback.
+  `AT+CPOF`, with a PWRKEY pulse as fallback. Every report exit that may have
+  left the modem powered runs best-effort shutdown before sleeping.
+- UART writes loop over short FIFO writes; SMS waits for the bare `>` prompt
+  byte (no trailing newline), and HTTP sends exactly the declared
+  `AT+HTTPDATA` length then waits for `+HTTPACTION` without consuming an
+  interleaved `OK` first.
 
 ## Bench checklist (before trusting any of it)
 
@@ -195,8 +208,12 @@ Modem I2C address: 0x19 (LIS2DH, SDO/SA0 high).
    the carrier resets port-80 traffic on this path; do not use PPP for the
    uplink.
 4. **INT1 wake**: verify the IMU actually wakes the chip (GPIO0 path). If not,
-   rewire to GPIO3 and change `IMU_INT1`. The pull-down on the wake pin is
-   load-bearing — a floating pad wakes immediately and forever.
+   rewire to a different RTC-capable pin and change the GPIO binding in
+   `src/bin/main.rs` (and the probes); the `config::IMU_INT1` value is
+   documentation only. The pull-down on the wake pin is load-bearing — a
+   floating pad wakes immediately and forever. Also verify `INT1_SRC` IA stays
+   low at rest: the driver enables the INT1 high-pass filter so gravity does
+   not hold the interrupt asserted; threshold LSB is 16 mg at ±2 g.
 5. **`AT+CPOF`**: confirm the module powers down and that the next `AT` probe
    (not PWRKEY) is the right recovery after it.
 6. **RTC memory**: verify `mono_ms` advances across sleeps by comparing two

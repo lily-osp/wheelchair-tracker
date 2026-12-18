@@ -109,15 +109,21 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
         unix_fix
     );
 
-    let mut url = String::<320>::new();
-    let _ = write!(
+    let mut url = String::<192>::new();
+    if write!(
         &mut url,
-        "http://{}/api/v2/{}/feeds/{}/data?X-AIO-Key={}",
+        "http://{}:{}/api/v2/{}/feeds/{}/data?X-AIO-Key={}",
         cfg::SERVER_HOST,
+        cfg::SERVER_PORT,
         cfg::AIO_USER,
         cfg::AIO_FEED_LOCATION,
         cfg::AIO_KEY
-    );
+    )
+    .is_err()
+    {
+        esp_println::println!("http=BadUrl");
+        idle().await;
+    }
 
     esp_println::println!("posting payload: {}", loc_body.as_str());
     match uplink::post_json(&mut sim, url.as_str(), loc_body.as_bytes()).await {

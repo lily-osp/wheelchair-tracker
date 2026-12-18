@@ -3,6 +3,11 @@
 //! Verify every pin against the board's silkscreen before flashing.
 //! GPIO18/19 are USB Serial/JTAG on the C3 SuperMini and are unusable when
 //! programming over USB - the only path on this board.
+//!
+//! The pin constants below document the canonical wiring, but esp-hal binds
+//! pins by concrete peripheral type in `bin/main.rs` (and the probes). When
+//! rewiring, update the actual GPIO binding there as well, not just the number
+//! here.
 
 /// C3 TX -> modem RXD.
 pub const MODEM_TX: u8 = 4;
@@ -32,7 +37,7 @@ pub const MODE_SWITCH_FITTED: bool = true;
 /// 0x19 with SDO/SA0 high, 0x18 pulled low. Bench-verified at 0x18
 /// (SA0/SDO low) on 2026-11-05.
 pub const IMU_ADDR: u8 = 0x18;
-/// 250 mg at 16 mg/digit in LIS2DH low-power mode.
+/// INT1_THS register value: 16 mg/LSB at ±2 g, so 16 ≈ 256 mg (0.25 g).
 pub const IMU_THRESHOLD: u8 = 16;
 pub const IMU_DURATION: u8 = 2;
 

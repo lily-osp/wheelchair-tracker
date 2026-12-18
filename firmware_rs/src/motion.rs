@@ -57,8 +57,12 @@ pub fn update(
         state.moving_streak = state.moving_streak.saturating_add(1);
         state.idle_streak = 0;
     } else {
-        state.idle_streak = state.idle_streak.saturating_add(1);
         state.moving_streak = 0;
+        if (magnitude_mg - 1000).abs() <= params.exit_mg {
+            state.idle_streak = state.idle_streak.saturating_add(1);
+        } else {
+            state.idle_streak = 0;
+        }
     }
 
     if !state.is_moving() && state.moving_streak >= params.samples {
@@ -66,10 +70,7 @@ pub fn update(
         return MotionEvent::BecameMoving;
     }
 
-    if state.is_moving()
-        && state.idle_streak >= params.samples
-        && (magnitude_mg - 1000).abs() <= params.exit_mg
-    {
+    if state.is_moving() && state.idle_streak >= params.samples {
         state.set_moving(false);
         return MotionEvent::BecameParked;
     }
@@ -161,14 +162,31 @@ mod tests {
             update(&mut s, active(), 1300, &P);
         }
         assert!(s.is_moving());
-        // Idle wakes but magnitude outside the exit band: still moving.
+        // Idle wakes outside the exit band reset the still streak: still moving.
         let (m, mag) = idle(1300);
         assert_eq!(update(&mut s, m, mag, &P), MotionEvent::None);
         // Inside the band but streak not satisfied: still moving.
         let (m, mag) = idle(1000);
         assert_eq!(update(&mut s, m, mag, &P), MotionEvent::None);
+        assert_eq!(update(&mut s, m, mag, &P), MotionEvent::None);
         assert_eq!(update(&mut s, m, mag, &P), MotionEvent::BecameParked);
         assert!(!s.is_moving());
+    }
+
+    #[test]
+    fn still_streak_resets_when_magnitude_leaves_exit_band() {
+        let mut s = state();
+        for _ in 0..3 {
+            update(&mut s, active(), 1000, &P);
+        }
+        assert!(s.is_moving());
+        let (m, still) = idle(1000);
+        let (m_bump, bumped) = idle(1200);
+        assert_eq!(update(&mut s, m, still, &P), MotionEvent::None);
+        assert_eq!(update(&mut s, m_bump, bumped, &P), MotionEvent::None);
+        assert_eq!(update(&mut s, m, still, &P), MotionEvent::None);
+        assert_eq!(update(&mut s, m, still, &P), MotionEvent::None);
+        assert_eq!(update(&mut s, m, still, &P), MotionEvent::BecameParked);
     }
 
     #[test]

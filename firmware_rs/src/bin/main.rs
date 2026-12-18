@@ -8,10 +8,11 @@
 //! Uplink channel is a hardware choice: the SPST switch on `cfg::MODE_SWITCH`
 //! picks SMS (closed) or internet/HTTP (open) and is sampled on every wake.
 //!
-//! Hardware status (2026-10-29): boot, RTC-state persistence, exact mono
-//! restoration and the sleep/wake loop are verified on a real C3 with no
-//! peripherals attached. The modem/I2C/INT1 paths remain bench-pending - see
-//! `firmware_rs/README.md` and `docs/hardware.md`.
+//! Hardware status: boot, RTC-state persistence, sleep/wake loop, modem AT/SMS
+//! and AT+HTTP are verified on a real C3/SIM7600; LIS2DH I2C reads are verified
+//! at 0x18, while physical INT1 GPIO wake, SMS round-trip, CPOF, sleep current
+//! and a full-image GNSS report remain bench-pending - see `firmware_rs/README.md`
+//! and `docs/hardware.md`.
 
 #![no_std]
 #![no_main]
@@ -28,7 +29,7 @@ use esp_hal::clock::CpuClock;
 use esp_hal::gpio::{Event, Input, InputConfig, Level, Output, OutputConfig, Pull, WakeupConfig};
 use esp_hal::i2c::master::{Config as I2cConfig, I2c};
 use esp_hal::rtc_cntl::sleep::{LowPower, RtcSleepConfig};
-use esp_hal::rtc_cntl::{WakeupSource, wakeup_cause};
+use esp_hal::rtc_cntl::{Rtc, WakeupSource, wakeup_cause};
 use esp_hal::timer::timg::TimerGroup;
 use esp_hal::uart::{Config as UartConfig, Uart};
 use heapless::String;
@@ -72,6 +73,7 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
 
     let mut lp = LowPower::new(peripherals.LPWR);
+    let rtc = Rtc::new(peripherals.RTC_TIMER);
 
     // PWRKEY gate: idle LOW, pulse HIGH. The level is set here, at
     // construction - never written before the pin exists (issue #5).
@@ -113,13 +115,29 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     // exact pattern. There is one task and one borrow, taken here.
     #[allow(clippy::deref_addrof, reason = "&raw mut avoids static_mut_refs")]
     let state: &'static mut PersistState = unsafe { &mut *(&raw mut PERSIST) };
+    let rtc_now_ms = rtc_ms(&rtc);
     if !state.is_valid() {
         state.reset();
+        state.rtc_anchor_ms = rtc_now_ms;
         state.next_report_ms = state.mono_ms + cfg::POLL_MS as u64;
+        state.seal();
+    } else if rtc_now_ms < state.rtc_anchor_ms.saturating_sub(1000) {
+        // RTC counter restarted under a surviving state (e.g. brownout);
+        // stale logical deadlines are meaningless, start clean.
+        state.reset();
+        state.rtc_anchor_ms = rtc_now_ms;
+        state.next_report_ms = state.mono_ms + cfg::POLL_MS as u64;
+        state.seal();
+    } else {
+        // The RTC timer keeps running through deep sleep, so its delta is the
+        // real time spent asleep + booting, on timer and GPIO wakes alike.
+        let elapsed = rtc_now_ms.saturating_sub(state.rtc_anchor_ms);
+        state.mono_ms = state.mono_ms.saturating_add(elapsed);
+        state.rtc_anchor_ms = rtc_now_ms;
         state.seal();
     }
 
-    let via = read_mode(&mut mode_switch, state).await;
+    let via = effective_via(read_mode(&mut mode_switch, state).await);
 
     let params = MotionParams {
         enter_mg: cfg::MOVE_ENTER_MG,
@@ -137,19 +155,27 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     arm_int1_wake(&mut imu_int);
 
     let cause = wakeup_cause();
-    if cause.contains(WakeupSource::Gpio) {
-        esp_println::println!("wake=GPIO");
-        on_motion_wake(state, &mut i2c, &mut imu_int, &params, via);
-    } else if cause.contains(WakeupSource::Timer) {
-        esp_println::println!("wake=Timer mono={}ms", state.mono_ms);
-        on_timer_wake(
+    let gpio_wake = cause.contains(WakeupSource::Gpio);
+    let timer_wake = cause.contains(WakeupSource::Timer);
+    if gpio_wake || timer_wake {
+        if gpio_wake && timer_wake {
+            esp_println::println!("wake=GPIO+Timer mono={}ms", state.mono_ms);
+        } else if gpio_wake {
+            esp_println::println!("wake=GPIO mono={}ms", state.mono_ms);
+        } else {
+            esp_println::println!("wake=Timer mono={}ms", state.mono_ms);
+        }
+        let mut awake_mark = Instant::now();
+        on_wake(
             state,
             &mut i2c,
-            &mut imu_int,
             &params,
             via,
+            gpio_wake,
+            timer_wake,
             &mut pwrkey_gate,
             modem_uart,
+            &mut awake_mark,
         )
         .await;
     } else {
@@ -159,7 +185,7 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     // report target.
 
     park_switch(&mut mode_switch);
-    arm_and_sleep(&mut lp, &mut imu_int, state, sleep_duration_ms(state)).await
+    arm_and_sleep(&mut lp, &mut imu_int, state, sleep_duration_ms(state), &rtc).await
 }
 
 /// Samples the mode switch and records the channel in the persisted state.
@@ -171,7 +197,12 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
 async fn read_mode(switch: &mut Input<'_>, state: &mut PersistState) -> ReportVia {
     let previous = ReportVia::from_u8(state.via);
     if !cfg::MODE_SWITCH_FITTED {
-        return cfg::REPORT_VIA_DEFAULT;
+        let via = cfg::REPORT_VIA_DEFAULT;
+        if state.via != via.as_u8() {
+            state.via = via.as_u8();
+            state.seal();
+        }
+        return via;
     }
 
     let mut low = 0u8;
@@ -201,69 +232,67 @@ async fn read_mode(switch: &mut Input<'_>, state: &mut PersistState) -> ReportVi
     via
 }
 
+/// Resolves a selected channel against configured capabilities. SMS with no
+/// `owner` would fail every send, so fall back before bring-up (which decides
+/// whether the APN is configured) and before cadence selection.
+fn effective_via(via: ReportVia) -> ReportVia {
+    if via == ReportVia::Sms && cfg::OWNER.is_empty() {
+        esp_println::println!("sms=disabled owner_not_configured fallback=http");
+        ReportVia::Http
+    } else {
+        via
+    }
+}
+
 /// Drops the switch pull-up before sleep. A closed switch across the ~45 k
 /// internal pull-up draws ~73 uA, which alone exceeds the sleep budget.
 fn park_switch(switch: &mut Input<'_>) {
     switch.apply_config(&InputConfig::default().with_pull(Pull::None));
 }
 
-/// Motion-only wake: classify, bill one poll period, never touch the modem.
-fn on_motion_wake(
+/// Handles any non-power-on wake. Time has already been advanced from the RTC
+/// anchor, so GPIO and timer wakes share one due check: a burst of GPIO
+/// interrupts can no longer postpone an overdue report forever.
+#[allow(clippy::too_many_arguments)]
+async fn on_wake(
     state: &mut PersistState,
     i2c: &mut I2c<'_, esp_hal::Blocking>,
-    imu_int: &mut Input<'_>,
     params: &MotionParams,
     via: ReportVia,
+    gpio_wake: bool,
+    timer_wake: bool,
+    gate: &mut Output<'_>,
+    modem_uart: &'static mut Uart<'static, esp_hal::Async>,
+    awake_mark: &mut Instant,
 ) {
-    // Sleep length is unknown on this path; bill one poll period as the
-    // lower bound, so cadence math stays conservative.
-    state.mono_ms += cfg::POLL_MS as u64;
+    let event = classify_motion(state, i2c, params, gpio_wake);
+    advance_awake(state, awake_mark);
 
-    let event = classify_motion(state, i2c, imu_int, params);
     if !state.is_settled() {
         state.set_settled(true);
-        state.next_report_ms = if state.is_moving() {
-            state.mono_ms + MIN_SLEEP_MS
-        } else {
-            state.mono_ms + via.idle_ms() as u64
-        };
+        if !timer_wake {
+            state.next_report_ms = if state.is_moving() {
+                state.mono_ms + MIN_SLEEP_MS
+            } else {
+                state.mono_ms + via.idle_ms() as u64
+            };
+        }
     }
     if event != MotionEvent::None {
         // Transition: report as soon as the sleep floor allows.
         state.next_report_ms = state.mono_ms + MIN_SLEEP_MS;
     }
     state.seal();
-}
-
-/// Timer wake: the heartbeat. Reports when due, re-arms otherwise.
-async fn on_timer_wake(
-    state: &mut PersistState,
-    i2c: &mut I2c<'_, esp_hal::Blocking>,
-    imu_int: &mut Input<'_>,
-    params: &MotionParams,
-    via: ReportVia,
-    gate: &mut Output<'_>,
-    modem_uart: &'static mut Uart<'static, esp_hal::Async>,
-) {
-    // Timer wakes are exact: the armed deadline was `sleep_target_ms`.
-    state.mono_ms = state.sleep_target_ms.max(state.mono_ms);
-
-    let _ = classify_motion(state, i2c, imu_int, params);
-
-    if !state.is_settled() {
-        state.set_settled(true);
-        state.seal();
-    }
 
     let due = state.mono_ms >= state.next_report_ms;
     esp_println::println!(
-        "timer: mono={}ms next={}ms due={}",
+        "wake: mono={}ms next={}ms due={}",
         state.mono_ms,
         state.next_report_ms,
         due
     );
     if due {
-        report(state, gate, modem_uart, via, "tick").await;
+        report(state, gate, modem_uart, via, "tick", awake_mark).await;
     }
 }
 
@@ -271,11 +300,14 @@ async fn on_timer_wake(
 fn classify_motion(
     state: &mut PersistState,
     i2c: &mut I2c<'_, esp_hal::Blocking>,
-    imu_int: &mut Input<'_>,
     params: &MotionParams,
+    wake_from_gpio: bool,
 ) -> MotionEvent {
-    let int1_latched = imu_int.is_interrupt_set();
+    // GPIO wake is wired only to LIS2DH INT1, and reconfiguring the sensor on
+    // boot may already have dropped the pad; treat the wake cause as a
+    // latched interrupt too. Timer wakes read the sensor's latched IA bit.
     let mut imu = lis2dh::Lis2dh::new(i2c, cfg::IMU_ADDR);
+    let int1_latched = wake_from_gpio || imu.motion_interrupt().unwrap_or(false);
     let magnitude_mg = imu.magnitude(200);
     if magnitude_mg < 0 {
         // A dead/unwired IMU must not be interpreted as PARKED. Treat the
@@ -308,8 +340,8 @@ async fn report(
     modem_uart: &'static mut Uart<'static, esp_hal::Async>,
     via: ReportVia,
     why: &str,
+    awake_mark: &mut Instant,
 ) {
-    let awake_started = Instant::now();
     // `init_with`, not `init`: the driver is built in place, so its 1 kB
     // line buffer never passes through this frame's stack.
     let sim = MODEM.init_with(|| sim7600::Sim7600::new(modem_uart, Duration::from_millis(1500), 2));
@@ -320,10 +352,16 @@ async fn report(
         ReportVia::Http => Some(cfg::APN),
         ReportVia::Sms => None,
     };
-    let modem_on = ensure_modem_on(gate, sim).await && sim.bring_up(apn).await;
+    let answered = ensure_modem_on(gate, sim).await;
+    let modem_on = answered && sim.bring_up(apn).await;
     esp_println::println!("report({}): via={} modem_on={}", why, via.name(), modem_on);
     if !modem_on {
-        advance_awake(state, awake_started);
+        // If the module did answer, bring_up may have failed half-way; do not
+        // leave it powered (~10 mA) for the whole sleep.
+        if answered {
+            modem_off(sim, gate).await;
+        }
+        advance_awake(state, awake_mark);
         state.next_report_ms = state.mono_ms + RETRY_AFTER_FAIL_MS;
         state.seal();
         return;
@@ -333,22 +371,25 @@ async fn report(
     let fix_ok = if fix_fresh(state) {
         true
     } else if state.is_moving() || !state.has_fix() {
-        acquire_fix(state, sim).await
+        acquire_fix(state, sim, awake_mark).await
     } else {
         false
     };
 
     if !fix_ok && !state.has_fix() {
-        advance_awake(state, awake_started);
+        modem_off(sim, gate).await;
+        advance_awake(state, awake_mark);
         state.next_report_ms = state.mono_ms + RETRY_AFTER_FAIL_MS;
         state.seal();
-        modem_off(sim, gate).await;
         return;
     }
 
-    advance_awake(state, awake_started);
+    advance_awake(state, awake_mark);
     let sent = send_report(state, sim, via, why).await;
     esp_println::println!("report: sent={}", sent);
+
+    modem_off(sim, gate).await;
+    advance_awake(state, awake_mark);
 
     // Cadence advances on a successful send; failures retry sooner.
     state.next_report_ms = state.mono_ms
@@ -362,12 +403,14 @@ async fn report(
             RETRY_AFTER_FAIL_MS
         };
     state.seal();
-
-    modem_off(sim, gate).await;
 }
 
 /// GNSS acquisition: powered poll until a valid fix or the deadline.
-async fn acquire_fix(state: &mut PersistState, sim: &mut sim7600::Sim7600<'_>) -> bool {
+async fn acquire_fix(
+    state: &mut PersistState,
+    sim: &mut sim7600::Sim7600<'_>,
+    awake_mark: &mut Instant,
+) -> bool {
     if !sim.gnss_on().await {
         return false;
     }
@@ -377,6 +420,7 @@ async fn acquire_fix(state: &mut PersistState, sim: &mut sim7600::Sim7600<'_>) -
         if let Some(fix) = sim.position().await
             && fix.valid()
         {
+            advance_awake(state, awake_mark);
             got = Some(fix);
             break;
         }
@@ -397,10 +441,10 @@ async fn acquire_fix(state: &mut PersistState, sim: &mut sim7600::Sim7600<'_>) -
     true
 }
 
-fn advance_awake(state: &mut PersistState, started: Instant) {
-    let elapsed = Instant::now()
-        .saturating_duration_since(started)
-        .as_millis();
+fn advance_awake(state: &mut PersistState, last: &mut Instant) {
+    let now = Instant::now();
+    let elapsed = now.saturating_duration_since(*last).as_millis();
+    *last = now;
     state.mono_ms = state.mono_ms.saturating_add(elapsed);
 }
 
@@ -412,7 +456,7 @@ async fn send_report(
     why: &str,
 ) -> bool {
     let age_ms = state.fix_age_ms(state.mono_ms);
-    let age_s = (age_ms / 1000) as u32;
+    let age_s = (age_ms / 1000).min(u32::MAX as u64) as u32;
     let stale = age_ms > cfg::FIX_STALE_MS as u64;
 
     let mut body = String::<160>::new();
@@ -430,15 +474,6 @@ async fn send_report(
             why
         ),
     );
-
-    // The switch says SMS but no recipient is configured: fall back to HTTP
-    // rather than go silent, and say so on the console.
-    let via = if via == ReportVia::Sms && cfg::OWNER.is_empty() {
-        esp_println::println!("sms=disabled owner_not_configured fallback=http");
-        ReportVia::Http
-    } else {
-        via
-    };
 
     match via {
         ReportVia::Sms => sim.sms_send(cfg::OWNER, body.as_str()).await.is_ok(),
@@ -470,16 +505,22 @@ async fn send_http(state: &PersistState, sim: &mut sim7600::Sim7600<'_>, body: &
     // The key goes in the query string because AT+HTTPPARA cannot set custom
     // headers (see uplink.rs).
     let mut url = String::<192>::new();
-    let _ = core::fmt::Write::write_fmt(
+    if core::fmt::Write::write_fmt(
         &mut url,
         format_args!(
-            "http://{}/api/v2/{}/feeds/{}/data?X-AIO-Key={}",
+            "http://{}:{}/api/v2/{}/feeds/{}/data?X-AIO-Key={}",
             cfg::SERVER_HOST,
+            cfg::SERVER_PORT,
             cfg::AIO_USER,
             cfg::AIO_FEED_LOCATION,
             cfg::AIO_KEY
         ),
-    );
+    )
+    .is_err()
+    {
+        esp_println::println!("http=BadUrl");
+        return false;
+    }
 
     match uplink::post_json(sim, url.as_str(), loc_body.as_bytes()).await {
         Ok(status) => {
@@ -528,9 +569,12 @@ async fn pulse_pwrkey(gate: &mut Output<'_>) {
 }
 
 /// Powers the module down fully for sleep. `AT+CPOF` is preferred; the
-/// PWRKEY fallback covers builds without it (bench item).
+/// PWRKEY fallback covers builds where the command answers `ERROR`. A timeout
+/// is not retried through PWRKEY because the module may already have powered
+/// off mid-command — pulsing it again would toggle the modem back on.
 async fn modem_off(sim: &mut sim7600::Sim7600<'_>, gate: &mut Output<'_>) {
-    if !sim.ok("AT+CPOF").await {
+    let (ok, timed_out) = sim.ok_or_timed_out("AT+CPOF").await;
+    if !ok && !timed_out {
         pulse_pwrkey(gate).await;
     }
     Timer::after_millis(2000).await;
@@ -550,14 +594,19 @@ fn arm_int1_wake(imu_int: &mut Input<'_>) {
     let _ = imu_int.apply_wakeup_config(&WakeupConfig::default().with_low_power_path(true));
 }
 
+fn rtc_ms(rtc: &Rtc<'_>) -> u64 {
+    rtc.time_since_power_up().as_millis()
+}
+
 /// Arms the timer deadline and enters deep sleep. Does not return.
 async fn arm_and_sleep(
     lp: &mut LowPower<'_>,
     imu_int: &mut Input<'_>,
     state: &'static mut PersistState,
     sleep_ms: u64,
+    rtc: &Rtc<'_>,
 ) -> ! {
-    state.sleep_target_ms = state.mono_ms + sleep_ms;
+    state.rtc_anchor_ms = rtc_ms(rtc);
     state.seal();
     esp_println::println!("sleep {}ms", sleep_ms);
     arm_int1_wake(imu_int);

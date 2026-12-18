@@ -47,32 +47,45 @@
 
       apps = forAll (system:
         let
-          pkgs = import nixpkgs { inherit system; };
+          pkgs = import nixpkgs {
+            inherit system;
+            overlays = [ (import rust-overlay) ];
+          };
+          toolchain = pkgs.rust-bin.fromRustupToolchainFile
+            ./firmware_rs/rust-toolchain.toml;
           fw = "firmware_rs/target/riscv32imc-unknown-none-elf/debug/firmware_rs";
           probe = "firmware_rs/target/riscv32imc-unknown-none-elf/debug/modem_probe";
-          cargo = "cargo build --manifest-path firmware_rs/Cargo.toml";
+          # Build from firmware_rs/ so its .cargo/config.toml (C3 target,
+          # rustflags, esp-config) is discovered; `--manifest-path` from the
+          # repo root silently builds for the host instead.
+          flash = pkgs.writeShellScript "flash" ''
+            set -euo pipefail
+            export PATH="${toolchain}/bin:${pkgs.espflash}/bin:$PATH"
+            [ -d firmware_rs ] || { echo "run from the wheelchair-tracker repo root" >&2; exit 1; }
+            (cd firmware_rs && cargo build --bin firmware_rs)
+            exec espflash flash --chip esp32c3 --monitor ${fw}
+          '';
+          probe_app = pkgs.writeShellScript "probe" ''
+            set -euo pipefail
+            export PATH="${toolchain}/bin:${pkgs.espflash}/bin:$PATH"
+            [ -d firmware_rs ] || { echo "run from the wheelchair-tracker repo root" >&2; exit 1; }
+            (cd firmware_rs && cargo build --bin modem_probe)
+            exec espflash flash --chip esp32c3 --monitor ${probe}
+          '';
         in
         {
           flash = {
             type = "app";
-            program = toString (pkgs.writeShellScript "flash" ''
-              set -e
-              ${cargo}
-              exec ${pkgs.espflash}/bin/espflash flash --chip esp32c3 --monitor ${fw}
-            '');
+            program = toString flash;
           };
           probe = {
             type = "app";
-            program = toString (pkgs.writeShellScript "probe" ''
-              set -e
-              ${cargo} --bin modem_probe
-              exec ${pkgs.espflash}/bin/espflash flash --chip esp32c3 --monitor ${probe}
-            '');
+            program = toString probe_app;
           };
           monitor = {
             type = "app";
             program = toString (pkgs.writeShellScript "monitor" ''
-              exec ${pkgs.espflash}/bin/espflash monitor --chip esp32c3 /dev/ttyACM0
+              exec ${pkgs.espflash}/bin/espflash monitor --chip esp32c3 "''${1:-/dev/ttyACM0}"
             '');
           };
         });

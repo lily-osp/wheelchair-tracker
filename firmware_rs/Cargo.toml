@@ -17,7 +17,7 @@ name = "modem_probe"
 path = "./src/bin/modem_probe.rs"
 required-features = ["firmware"]
 
-# Bench-only path: registration, DNS, PPP dial, one Adafruit IO POST.
+# Bench-only path: registration check + the production AT+HTTP uplink path.
 [[bin]]
 name = "net_probe"
 path = "./src/bin/net_probe.rs"

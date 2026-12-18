@@ -76,9 +76,10 @@ fn main() -> ! {
             idle(&delay);
         }
         esp_println::println!(
-            "configured @0x{:02x}: threshold={} (1/16 g), duration={} samples",
+            "configured @0x{:02x}: threshold={} ({} mg at 16 mg/LSB), duration={} samples",
             addr,
             cfg::IMU_THRESHOLD,
+            cfg::IMU_THRESHOLD as u16 * 16,
             cfg::IMU_DURATION
         );
         let _ = imu.clear_interrupt();

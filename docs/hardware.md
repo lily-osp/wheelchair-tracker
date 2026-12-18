@@ -11,6 +11,7 @@ this board.
 
 | C3 | To | Note |
 |---|---|---|
+| GPIO0 | LIS2DH INT1 | active-high wake input, internal pull-down (RTC wake pin) |
 | GPIO4 | modem RXD | UART TX |
 | GPIO5 | modem TXD | UART RX |
 | GPIO6 | PWRKEY gate | optional; N-MOSFET gate, **not** PWRKEY direct |
@@ -56,12 +57,12 @@ and drops off the network, and it will fail USB enumeration outright.
 The C3 SuperMini LED on GPIO8 draws 1.3–2 mA. Continuous:
 
 ```
-2 mA × 3.3 V × 24 h = 158 J/day
+2 mA × 3.3 V × 24 h  = 570 J/day   (370 J/day at 1.3 mA)
+5 µA × 3.3 V × 24 h  = 1.43 J/day
 ```
 
-Deep sleep for the same day at 5 µA is about 0.4 J. The LED is roughly **400×
-the entire sleep budget** — it will dominate battery life no matter how good the
-motion gating is.
+The LED is roughly **260–400× the C3 sleep budget** — it will dominate battery
+life no matter how good the motion gating is.
 
 Options, best first:
 
@@ -93,9 +94,10 @@ One GNSS fix:
 35 s × 120 mA × 3.3 V ≈ 13.9 J
 ```
 
-A full day of deep sleep is about 0.4 J. **One cold fix costs about 35 days of
-sleep.** This modelled ratio is why the firmware never acquires while parked,
-and why it reports a stale cached fix instead of re-fixing.
+A full day at the 5 µA C3 target is about 1.4 J (1.4 + 0.9 J with the LIS2DH
+sleeping too). **One cold fix costs about 10 days of C3-only sleep (~6 days
+with the sensor).** This modelled ratio is why the firmware never acquires
+while parked, and why it reports a stale cached fix instead of re-fixing.
 
 The shipping firmware uses LIS2DH INT1 deep-sleep wake; `POLL_MS` is only a
 conservative accounting increment for a motion wake, not a 5 s polling loop.
@@ -163,32 +165,35 @@ these via its own code paths (`lis2dh::probe`, `sim7600::position`).
    no SIM and no antenna: `AT`, `ATI` and `AT+CGMR` answering is the pass
    condition. `+CME ERROR: 10` from `AT+CPIN?` (empty slot) and `+CSQ: 99,99`
    are the correct replies without a card and antenna.
-1. **I2C scan.** The bus must list `0x19` (or `0x18` if SDO/SA0 is low).
-   Nothing works until this passes.
+1. **I2C scan.** The bus must list `0x18` on this bench (SA0/SDO low,
+   bench-verified; `0x19` if SA0 is high). Nothing works until this passes.
 2. **LIS2DH register readback.** Confirm `WHO_AM_I` returns `0x33` and that
    `OUT_X_L` changes when you tilt the device. Static readings mean the driver
    or the address is wrong, not the sensor.
-3. **Motion threshold tuning.** Shake the device and check the interrupt
-   actually fires and the firmware classifies it. `0x08` (0.5 g) is a starting
-   point. Vibration from a real floor will false-trigger below roughly `0x04`;
-   verify on the actual chair, not a desk.
+3. **Motion threshold tuning.** The firmware enables the INT1 high-pass filter
+   so static gravity is ignored; `INT1_CFG=0x3F` covers both directions on all
+   axes. The threshold register is 16 mg/LSB at ±2 g (`IMU_THRESHOLD` = 16 is
+   ~256 mg). At rest `INT1_SRC` IA and GPIO0 must stay low; shake/tilt and
+   confirm the interrupt fires and classifies. Verify on the actual chair, not
+   a desk.
 4. **GNSS acquisition.** Confirm a fix arrives via `AT+CGNSSINFO` (needs outdoor
    sky view; indoors this will not succeed and that is expected).
-5. **SMS round trip.** Verify a ping arrives before trusting any of the above
-   on battery.
-5. **Mode switch.** Flash `mode_probe`: open reads `level=high via=http`,
+5. **SMS round trip.** Verify a ping arrives before trusting SMS on battery:
+   the firmware waits for the bare `>` prompt, sends the body, and requires
+   `+CMGS` plus `OK`.
+6. **Mode switch.** Flash `mode_probe`: open reads `level=high via=http`,
    closed reads `level=low via=sms`. Then confirm on `firmware_rs` that a
    report actually goes out over each channel, and re-measure sleep current
    with the switch **closed** — a pull-up left enabled shows up as ~73 µA.
-6. **AT+HTTP uplink**. Flash `http_probe`/`net_probe`: `+HTTPACTION: 1,200,...`
+7. **AT+HTTP uplink**. Flash `http_probe`/`net_probe`: `+HTTPACTION: 1,200,...`
    and the point appears in the Adafruit feed. ✔ 2026-11-05 over the ESP32
    UART (SIM7600CE-T, Telkomsel). `PPP` (`ATD*99***1#`) was exercised but
    port-80 traffic was reset on this path — do not use PPP. See
    `firmware_rs/README.md`.
-7. **Current draw.** Measure deep-sleep current with the LED removed. If it is
+8. **Current draw.** Measure deep-sleep current with the LED removed. If it is
    above ~50 µA something else is awake — check for a floating pin or the modem
    not entering sleep.
-8. **Endurance.** Log a full day parked, then a full day moving, and measure
+9. **Endurance.** Log a full day parked, then a full day moving, and measure
    actual cell drain. Compare against the modelled budget before shipping.
 
 ## Open items

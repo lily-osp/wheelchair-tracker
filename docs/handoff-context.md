@@ -2,8 +2,9 @@
 
 Snapshot for replicating and continuing work on another machine.  
 Repo: `lily-osp/wheelchair-tracker`  
-Branch: `main` @ `694b509` (origin/main synced at time of dump)  
-Working tree: clean (this dump created as a new doc — commit if you want it tracked).
+Branch: `main` (snapshot originally taken at `694b509`; see `git log` for
+current HEAD and later refinement commits). Working tree was clean at dump
+time.
 
 > **Secrets:** `firmware_rs/adafruit.toml` is **git-ignored** and contains the real Adafruit IO key/username/APN. It is **not** included here. Copy `firmware_rs/adafruit.toml.example` → `firmware_rs/adafruit.toml` and fill values (see below). Never commit `adafruit.toml`.
 
@@ -32,7 +33,7 @@ Working tree: clean (this dump created as a new doc — commit if you want it tr
 # build firmware + host tests
 cd firmware_rs
 cargo build --bins
-cargo test --no-default-features --target x86_64-unknown-linux-gnu   # 40 passed
+cargo test --no-default-features --target x86_64-unknown-linux-gnu   # 51 passed
 
 # flash (pick a bin/elf)
 espflash flash --chip esp32c3 target/riscv32imc-unknown-none-elf/debug/<bin>
@@ -92,8 +93,8 @@ apn = "internet"              # Telkomsel example; carrier PDP context
   - `AT+HTTPREAD` after POST may ERROR; success is taken from `+HTTPACTION` status.
   - `uplink.rs` builds URL/body, handles init/retry/term, waits for `DOWNLOAD` and `+HTTPACTION`.
 - **APN** must be set for PDP context (e.g. Telkomsel `internet`) via `adafruit.toml` → `CFG_APN`.
-- **LIS2DH:** address **0x18** on this board. **Bug fixed:** multi-byte OUT reads require auto-increment (`OUT_X_L | 0x80`) in `lis2dh.rs`; without it accel reads were all-zero. Host tests pass (40).
-- **INT1 deep-sleep wake:** LIS2 `INT1_SRC` shows IA/activity and accel is good, but **GPIO0 level not observed high** in static samples and a 300s `sleep_wake_probe` capture saw no GPIO wake. Suspect INT1 pin routing/level/polarity or 6D-config behavior for a sustained wake level — verify with `imu_probe` during shake and confirm LIS2 **INT1** pad → **C3 GPIO0** (not INT2).
+- **LIS2DH:** address **0x18** on this board. **Bug fixed:** multi-byte OUT reads require auto-increment (`OUT_X_L | 0x80`) in `lis2dh.rs`; without it accel reads were all-zero. Host tests pass (51).
+- **INT1 deep-sleep wake:** LIS2 `INT1_SRC` shows IA/activity and accel is good, but **GPIO0 level not observed high** in static samples and a 300s `sleep_wake_probe` capture saw no GPIO wake. The driver now enables the INT1 high-pass filter (`CTRL_REG2=0x01`, `INT1_CFG=0x3F`) so static gravity does not hold IA asserted; verify with `imu_probe` at rest (IA low) and during shake, and confirm LIS2 **INT1** pad → **C3 GPIO0** (not INT2).
 - **USB-JTAG observability:** device/tty can flap; USB-JTAG may drop during deep sleep, so full-image serial traces are hard — prefer `net_probe`/`report_probe` (awake) for uplink/GNSS validation.
 
 ## 6) Current bench status (last checked)

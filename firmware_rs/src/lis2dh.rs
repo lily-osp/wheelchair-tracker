@@ -25,13 +25,21 @@ pub const OUT_X_L: u8 = 0x28;
 /// Set MSB for register auto-increment on multi-byte reads.
 const AUTO_INC: u8 = 0x80;
 
-/// CTRL_REG1: LPen=1 low-power, BDU=1 block update, XYZ_EN=111, ODR=10 Hz -
-/// the lowest rate that still gates reliably.
+/// CTRL_REG1: LPen=1 low-power, XYZ_EN=111, ODR=10 Hz - the lowest rate that
+/// still gates reliably.
 pub const CTRL1_LP_10HZ: u8 = 0x2F;
-/// CTRL_REG4: ±2 g so a chair bump is in range without clipping.
-pub const CTRL4_2G: u8 = 0x00;
-/// INT1_CFG: latch on any of the three axes.
-pub const INT1_ANY_AXIS: u8 = 0x2A;
+/// CTRL_REG4: BDU=1 block update, ±2 g so a chair bump is in range without
+/// clipping.
+pub const CTRL4_2G: u8 = 0x80;
+/// CTRL_REG2: route the high-pass filter to INT1 (HP_IA1=1) while leaving
+/// FDS=0, so the interrupt compares motion against the threshold without the
+/// static 1 g gravity offset, yet OUT_* still reports the raw, unfiltered
+/// acceleration for the magnitude check. Without the HPF, 0x2A/0x3F high
+/// events fire continuously whenever gravity sits on a positive axis.
+pub const CTRL2_HP_INT1: u8 = 0x01;
+/// INT1_CFG (AOI=0, 6D=0): OR of all three axes crossing the threshold in
+/// either direction, using the high-pass-filtered signal from CTRL_REG2.
+pub const INT1_ANY_AXIS: u8 = 0x3F;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error<B> {
@@ -67,22 +75,24 @@ impl<B: I2c> Lis2dh<B> {
         Ok(out[0])
     }
 
-    /// True when WHO_AM_I matches a known LIS2DH family value.
+    /// True when WHO_AM_I matches a compatible LIS2DH / LIS3DH-family value.
+    /// (Other ST parts such as 0x2A have a different register map and must
+    /// not be driven by this driver.)
     pub fn probe(&mut self) -> Result<bool, B::Error> {
         let who = self.read_reg(WHO_AM_I)?;
-        Ok(matches!(who, 0x32 | 0x33 | 0x2A))
+        Ok(matches!(who, 0x32 | 0x33))
     }
 
-    /// Low-power 10 Hz mode with a threshold interrupt on INT1.
+    /// Low-power 10 Hz mode with a high-pass, threshold interrupt on INT1.
     ///
-    /// `threshold` is in 1/16 g units (0x10 = 1 g). Start at 0x08 (0.5 g) and
-    /// tune against the real chair - below ~0x04, floor vibration
-    /// false-triggers constantly. `duration` = consecutive samples before
-    /// firing, 0 = 1.
+    /// `threshold` is a raw INT1_THS register value; with ±2 g range one LSB
+    /// is 16 mg (0x10 = 256 mg ≈ 0.25 g). Tune against the real chair - too
+    /// low and floor vibration false-triggers constantly. `duration` =
+    /// consecutive samples before firing; 0 means 1.
     pub fn configure(&mut self, threshold: u8, duration: u8) -> Result<(), B::Error> {
         self.write_reg(CTRL_REG1, CTRL1_LP_10HZ)?;
         self.write_reg(CTRL_REG4, CTRL4_2G)?;
-        self.write_reg(CTRL_REG2, 0x00)?; // no high-pass filter
+        self.write_reg(CTRL_REG2, CTRL2_HP_INT1)?;
         self.write_reg(INT1_CFG, INT1_ANY_AXIS)?;
         self.write_reg(INT1_THS, threshold)?;
         self.write_reg(INT1_DUR, duration)?;
@@ -138,10 +148,10 @@ impl<B: I2c> Lis2dh<B> {
         }
     }
 
-    /// Latched threshold interrupt. Reading INT1_SRC clears it (ST side
-    /// effect).
+    /// Latched threshold interrupt (`IA` bit 6 of INT1_SRC). Reading INT1_SRC
+    /// clears it (ST side effect).
     pub fn motion_interrupt(&mut self) -> Result<bool, B::Error> {
-        Ok(self.read_reg(INT1_SRC)? & 0x01 != 0)
+        Ok(self.read_reg(INT1_SRC)? & 0x40 != 0)
     }
 
     /// Clears the latched interrupt (the read has the clear side effect).
@@ -190,8 +200,7 @@ impl<B: I2c> Lis2dh<B> {
     pub fn who_am_i_name(v: u8) -> &'static str {
         match v {
             0x32 => "LIS2DH12",
-            0x33 => "LIS3DH-family clone",
-            0x2A => "LIS2DU-family clone",
+            0x33 => "LIS2DH/LIS3DH-family clone",
             _ => "unknown",
         }
     }
@@ -331,7 +340,11 @@ mod tests {
         imu.configure(0x08, 0).unwrap();
         let m = model.borrow();
         assert_eq!(m.regs[CTRL_REG1 as usize], CTRL1_LP_10HZ);
+        assert_eq!(m.regs[CTRL_REG2 as usize], CTRL2_HP_INT1);
+        assert_eq!(m.regs[CTRL_REG3 as usize], 0x40);
         assert_eq!(m.regs[CTRL_REG4 as usize], CTRL4_2G);
+        assert_eq!(m.regs[CTRL_REG5 as usize], 0x08);
+        assert_eq!(m.regs[INT1_CFG as usize], INT1_ANY_AXIS);
         assert_eq!(m.regs[INT1_THS as usize], 0x08);
         assert_eq!(m.regs[INT1_DUR as usize], 0);
     }
@@ -361,12 +374,14 @@ mod tests {
     }
 
     #[test]
-    fn motion_interrupt_reads_latch_bit() {
+    fn motion_interrupt_reads_ia_not_axis_bit() {
         let (mut imu, model) = imu();
-        model.borrow_mut().regs[INT1_SRC as usize] = 0x01;
+        model.borrow_mut().regs[INT1_SRC as usize] = 0x42;
         assert!(imu.motion_interrupt().unwrap());
-        // Reading the source also clears in the model (we emulate the side
-        // effect by checking the API contract only).
+        model.borrow_mut().regs[INT1_SRC as usize] = 0x01;
+        assert!(!imu.motion_interrupt().unwrap(), "XL alone is not IA");
+        model.borrow_mut().regs[INT1_SRC as usize] = 0x00;
+        assert!(!imu.motion_interrupt().unwrap());
     }
 
     #[test]
